@@ -1,5 +1,5 @@
 // 미니노트 PC(Windows) 앱 - Electron 메인 프로세스
-const { app, BrowserWindow, ipcMain, shell, protocol, net, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, protocol, net, dialog, Tray, Menu } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
@@ -21,9 +21,10 @@ function createWindow() {
     icon: path.join(__dirname, 'icon.png'),
     autoHideMenuBar: true,
     backgroundColor: '#f4f4f2',
-    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false },
+    webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
   });
   win.loadURL('app://syncnote/index.html');
+  keepAliveWhileBusy();
   // 외부 링크는 기본 브라우저로
   win.webContents.setWindowOpenHandler(({ url }) => { shell.openExternal(url); return { action: 'deny' }; });
 }
@@ -50,7 +51,42 @@ function focusWindow() {
   if (!win) return;
   if (win.isMinimized()) win.restore();
   win.show(); win.focus();
+  leaveBackground();
 }
+
+/* ---------- 파일을 보내는 중에 창을 닫으면: 창만 숨기고 트레이에 남아 있다가, 다 끝나면 스스로 종료 ---------- */
+let busy = { count: 0, percent: 0 };
+let tray = null;    // 숨어서 도는 동안에만 있음
+let quitting = false;
+function keepAliveWhileBusy() {
+  win.on('close', e => {
+    if (quitting || !busy.count) return;
+    e.preventDefault();
+    win.hide();
+    if (tray) return;
+    tray = new Tray(path.join(__dirname, 'icon.png'));
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '미니노트 열기', click: focusWindow },
+      { label: '지금 종료 (보내기 중단)', click: () => { quitting = true; app.quit(); } },
+    ]));
+    tray.on('click', focusWindow);
+    updateTray();
+    tray.displayBalloon({ title: '미니노트', content: '파일을 마저 보내는 중이에요. 다 끝나면 알아서 꺼져요.', iconType: 'info' });
+  });
+  // 화면 쪽이 죽으면 더 기다릴 게 없음
+  win.webContents.on('render-process-gone', () => { busy = { count: 0, percent: 0 }; if (tray) app.quit(); });
+  ipcMain.on('drive-busy', (_e, info) => {
+    busy = info;
+    if (!tray) return;
+    if (busy.count) updateTray(); else app.quit();
+  });
+  // 창이 숨어 있을 때 실패하면 화면의 알림이 안 보이므로 따로 알려줌
+  ipcMain.on('drive-failed', (_e, msg) => {
+    if (tray) { focusWindow(); dialog.showMessageBox(win, { type: 'warning', title: '미니드라이브', message: msg }); }
+  });
+}
+function updateTray() { tray.setToolTip(`미니노트 - 파일 ${busy.count}개 전송 중 ${busy.percent}%`); }
+function leaveBackground() { if (tray) { tray.destroy(); tray = null; } }
 
 /* ---------- 미니드라이브: 받은 파일을 폴더에 저장 ---------- */
 // 화면(web/drive.js)이 파일 조각을 base64로 순서대로 넘겨주면 '이름.part' 에 이어 쓰고, 다 받으면 원래 이름으로 바꾼다
@@ -72,8 +108,8 @@ function registerDrive() {
     });
     return r.canceled ? null : r.filePaths[0];
   });
-  ipcMain.handle('drive-save-begin', async (_e, folder, name) => {
-    const dir = folder || defaultFolder();
+  ipcMain.handle('drive-save-begin', async (_e, folder, sub, name) => {
+    const dir = path.join(folder || defaultFolder(), safeName(sub)); // sub: 보낸 날짜 폴더
     await fs.promises.mkdir(dir, { recursive: true });
     const id = crypto.randomBytes(8).toString('hex');
     const tmp = uniquePath(dir, safeName(name) + '.part');

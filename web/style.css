@@ -180,6 +180,21 @@ button { cursor: pointer; }
 .swatch.active { outline: 3px solid var(--note-text); outline-offset: 2px; }
 .banner { padding: 10px 16px; font-size: 13.5px; background: color-mix(in srgb, var(--note-text) 10%, transparent); flex: none; }
 .ed-body { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: auto; }
+.ed-wrap { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
+/* 폰: 맨 위/맨 아래 버튼 (글 영역 안쪽 오른쪽 아래 → 하단 도구·키보드와 겹치지 않음) */
+.ed-jump {
+  position: absolute; right: 10px; bottom: 8px; z-index: 2; display: flex; flex-direction: column; overflow: hidden;
+  border-radius: 10px; border: 1px solid var(--line); background: color-mix(in srgb, var(--surface) 88%, transparent);
+  color: var(--text); box-shadow: 0 2px 8px rgba(0,0,0,.2);
+}
+.ed-jump button { width: 38px; height: 38px; border: 0; padding: 0; background: none; display: grid; place-items: center; }
+.ed-jump button + button { border-top: 1px solid var(--line); }
+.ed-jump button:active { background: var(--bg); }
+.ed-jump svg { width: 19px; height: 19px; fill: currentColor; display: block; }
+:root[data-platform="desktop"] .ed-jump { display: none; }
+/* 맨 아래로 내렸을 때 마지막 줄이 버튼에 가리지 않게 여백 */
+:root:not([data-platform="desktop"]) .ed-text { flex: 1 0 auto; }
+:root:not([data-platform="desktop"]) .ed-wrap:has(.ed-jump:not(.hidden)) :is(.ed-text, .ed-list) { padding-bottom: 96px; }
 .ed-title {
   flex: none; border: 0; outline: 0; background: transparent; padding: 16px 18px 6px;
   font-size: 21px; font-weight: 700; width: 100%;

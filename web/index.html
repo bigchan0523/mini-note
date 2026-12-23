@@ -116,10 +116,17 @@
   </header>
   <div id="edPalette" class="palette hidden"></div>
   <div id="edTrashBanner" class="banner hidden">휴지통에 있는 노트예요. 위의 복원 버튼을 누르면 다시 편집할 수 있어요.</div>
-  <div class="ed-body">
+  <div class="ed-wrap">
+  <div id="edBody" class="ed-body">
     <input id="edTitle" class="ed-title" placeholder="제목" autocomplete="off">
     <div id="edRich" class="ed-text ed-rich is-empty" contenteditable="true" data-ph="메모 입력" spellcheck="false"></div>
     <div id="edList" class="ed-list hidden"></div>
+  </div>
+  <!-- 폰: 노트 맨 위 / 맨 아래로 -->
+  <div id="edJump" class="ed-jump hidden">
+    <button id="edTop" title="맨 위로" aria-label="맨 위로"><span data-icon="up"></span></button>
+    <button id="edBottom" title="맨 아래로" aria-label="맨 아래로"><span data-icon="down"></span></button>
+  </div>
   </div>
   <footer id="edMeta" class="ed-meta"></footer>
   <div class="ed-foot">

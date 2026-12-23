@@ -9,7 +9,7 @@ const CHUNK = 768 * 1024;              // 조각 크기 (Firestore 문서 1MB �
 const MAX_FILE = 300 * 1024 * 1024;    // 파일 하나 최대 300MB
 const MAX_TOTAL = 900 * 1024 * 1024;   // 서버에 쌓아둘 수 있는 총량 (Firestore 무료 1GB)
 const KEEP_DAYS = 7;                   // 서버에 올린 파일은 7일 뒤 자동 삭제 (받은 파일은 기기에 그대로 남음)
-const PARALLEL = 4;                    // 동시에 주고받는 조각 수
+const PARALLEL = 4;                    // 동시에 주고받는 조각 수 (폰에서 보내기는 DriveUploader.java 의 PARALLEL)
 
 const DAY = 86400000;
 const ICONS = {
@@ -70,9 +70,10 @@ const D = {
 const docsUrl = () => `https://firestore.googleapis.com/v1/projects/${D.api.projectId}/databases/(default)/documents`;
 const chunkPath = (fileId, i) => `users/${D.api.uid}/drive/${fileId}/chunks/${i}`;
 
-async function rest(method, url, body) {
+// keepTrying: 인터넷이 끊기거나 서버가 잠깐 아플 때 포기하지 않고 다시 시도할지 물어보는 함수 (보내기에서 사용)
+async function rest(method, url, body, keepTrying) {
   let lastErr;
-  for (let attempt = 0; attempt < 4; attempt++) {
+  for (let attempt = 0; attempt < 4 || (!lastErr.quota && keepTrying?.()); attempt++) {
     try {
       const r = await fetch(url, {
         method,
@@ -85,17 +86,19 @@ async function rest(method, url, body) {
         ? '오늘 무료 사용량을 다 썼어요. 내일 다시 시도하세요.'
         : `서버 오류 ${r.status}`);
       lastErr.status = r.status;
+      lastErr.quota = r.status === 429 || /RESOURCE_EXHAUSTED/.test(text);
       if (r.status >= 400 && r.status < 500 && r.status !== 429) throw lastErr; // 다시 해도 안 되는 오류
     } catch (e) {
       if (e.status && e.status < 500 && e.status !== 429) throw e;
+      if (/^auth\//.test(e.code || '') && e.code !== 'auth/network-request-failed') throw e; // 로그인이 풀림
       lastErr = e.status ? e : new Error('인터넷 연결을 확인하세요');
     }
-    await sleep(600 * (attempt + 1) ** 2);
+    await sleep(Math.min(30000, 600 * (attempt + 1) ** 2));
   }
   throw lastErr;
 }
-const putChunk = (fileId, i, b64) =>
-  rest('PATCH', `${docsUrl()}/${chunkPath(fileId, i)}`, { fields: { d: { bytesValue: b64 } } });
+const putChunk = (fileId, i, b64, keepTrying) =>
+  rest('PATCH', `${docsUrl()}/${chunkPath(fileId, i)}`, { fields: { d: { bytesValue: b64 } } }, keepTrying);
 const getChunk = async (fileId, i) =>
   (await rest('GET', `${docsUrl()}/${chunkPath(fileId, i)}`)).fields?.d?.bytesValue || '';
 async function deleteChunks(fileId, count) {
@@ -121,24 +124,16 @@ function blobSource(file) {
     thumbBlob: async () => file,
   };
 }
-// 폰에서 '공유'로 넘어온 파일 (네이티브 쪽이 앱 임시 폴더에 복사해 둔 것)
-function sharedSource(f) {
-  return {
-    name: f.name, size: f.size, type: f.type || '',
-    read: async (off, len) => (await D.native.readChunk({ path: f.path, offset: off, length: len })).data,
-    thumbBlob: async () => {
-      if (f.size > 40 * 1024 * 1024) return null;
-      const { Capacitor } = await import('@capacitor/core');
-      return (await fetch(Capacitor.convertFileSrc(f.path))).blob();
-    },
-    done: () => D.native.removeShared({ path: f.path }).catch(() => {}),
-  };
-}
 
+// 받은 파일은 저장 폴더 안의 '보낸 날짜' 폴더에 넣는다 (예: 2026-12-23)
+function dayFolder(ms) {
+  const d = new Date(ms), two = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+}
 // 받은 파일 쓰기(sink): append(base64) 를 순서대로 부르고 finish() → 저장된 위치
 async function openSink(meta) {
   if (platform === 'desktop') {
-    const id = await window.syncnote.driveSaveBegin(await desktopFolder(), meta.name);
+    const id = await window.syncnote.driveSaveBegin(await desktopFolder(), dayFolder(meta.createdAt), meta.name);
     return {
       append: b64 => window.syncnote.driveSaveAppend(id, b64),
       finish: () => window.syncnote.driveSaveFinish(id),
@@ -146,7 +141,7 @@ async function openSink(meta) {
     };
   }
   if (platform === 'android') {
-    const { id } = await D.native.beginSave({ name: meta.name, type: meta.type || '' });
+    const { id } = await D.native.beginSave({ name: meta.name, type: meta.type || '', sub: dayFolder(meta.createdAt) });
     return {
       append: data => D.native.appendSave({ id, data }),
       finish: async () => (await D.native.finishSave({ id })).uri,
@@ -221,48 +216,129 @@ export async function sendSources(sources) {
   if (!sources.length) return;
   if (!D.api) { sources.forEach(s => s.done?.()); return D.toast('파일을 보내려면 Google 로그인이 필요해요'); }
   if (!navigator.onLine) { sources.forEach(s => s.done?.()); return D.toast('오프라인이에요. 인터넷에 연결한 뒤 다시 보내세요'); }
-  let used = D.files.reduce((a, f) => a + (f.size || 0), 0);
-  for (const src of sources) {
-    if (src.size > MAX_FILE) { D.toast(`'${src.name}' 은(는) ${fmtSize(MAX_FILE)}보다 커서 보낼 수 없어요`); src.done?.(); continue; }
-    if (used + src.size > MAX_TOTAL) { D.toast('미니드라이브가 가득 찼어요. 목록에서 파일을 지운 뒤 다시 보내세요'); src.done?.(); continue; }
-    used += src.size;
-    upload(src); // 여러 개는 동시에 올라감 (조각 단위로 번갈아)
+  withinLimits(sources).forEach(upload); // 여러 개는 동시에 올라감 (조각 단위로 번갈아)
+}
+// 용량 제한을 넘는 파일은 빼고 돌려줌
+function withinLimits(sources) {
+  let used = allFiles().reduce((a, f) => a + (f.size || 0), 0);
+  return sources.filter(src => {
+    const size = Math.max(0, src.size);
+    if (size > MAX_FILE) { D.toast(`'${src.name}' 은(는) ${fmtSize(MAX_FILE)}보다 커서 보낼 수 없어요`); src.done?.(); return false; }
+    if (used + size > MAX_TOTAL) { D.toast('미니드라이브가 가득 찼어요. 목록에서 파일을 지운 뒤 다시 보내세요'); src.done?.(); return false; }
+    used += size;
+    return true;
+  });
+}
+const newMeta = (id, src) => ({
+  id, name: String(src.name).slice(0, 200), size: src.size, type: src.type || '',
+  chunks: Math.ceil(src.size / CHUNK), from: DEVICE.id, fromName: DEVICE.name,
+  createdAt: Date.now(), state: 'uploading', thumb: '', got: {},
+});
+
+/* ---------- 폰에서 보내기: 앱을 꺼도 계속되도록 안드로이드(UploadWorker.java)에 맡긴다 ---------- */
+// files: [{ name, size, type, uri 또는 path }]
+async function sendNative(files) {
+  if (!files.length) return;
+  const drop = f => f.path && D.native.removeShared({ path: f.path }).catch(() => {});
+  if (!D.api) { files.forEach(drop); return D.toast('파일을 보내려면 Google 로그인이 필요해요'); }
+  files = withinLimits(files.map(f => ({ ...f, done: () => drop(f) })));
+  if (!files.length) return;
+  const jobs = files.map(({ uri, path, ...f }) => {
+    const meta = newMeta(newId(), f);
+    D.jobs.set(meta.id, { kind: 'up', native: true, waiting: true, done: 0, total: 0, meta });
+    got[meta.id] = '';
+    return { id: meta.id, uri, path, meta };
+  });
+  saveGot();
+  render();
+  try {
+    await D.native.startUploads({ auth: D.api.nativeAuth(), jobs, chunkSize: CHUNK, maxSize: MAX_FILE });
+    if (!navigator.onLine) D.toast('오프라인이에요. 인터넷에 연결되면 자동으로 보낼게요');
+  } catch (e) {
+    console.error(e);
+    jobs.forEach(j => D.jobs.delete(j.id));
+    render();
+    D.toast('보내기를 시작하지 못했어요: ' + e.message);
   }
 }
+// 안드로이드가 알려주는 진행 상황을 화면 목록에 반영
+function onNativeUpload(u) {
+  if (u.result) {
+    D.jobs.delete(u.id);
+    if (u.result === 'done') D.toast(`'${u.meta.name}' 보냄`);
+    else if (u.result === 'failed') D.toast(`'${u.meta.name}' 보내기 실패: ${u.note}`);
+    return render();
+  }
+  const old = D.jobs.get(u.id);
+  const job = { kind: 'up', native: true, done: u.done, total: u.total, waiting: !u.running, note: u.note, meta: u.meta };
+  D.jobs.set(u.id, job);
+  if (!old || old.waiting !== job.waiting || old.note !== job.note) render(); else paintProgress(u.id);
+}
+async function refreshUploads() {
+  try {
+    const { uploads } = await D.native.getUploads();
+    const now = new Set(uploads.map(u => u.id));
+    D.jobs.forEach((j, id) => { if (j.native && !now.has(id)) D.jobs.delete(id); }); // 안 보는 사이 끝난 것
+    uploads.forEach(onNativeUpload);
+    render();
+  } catch (e) { console.error(e); }
+}
+// 서버 목록 + 아직 서버 목록에 안 뜬(대기 중인) 보내기
+function allFiles() {
+  const ids = new Set(D.files.map(f => f.id));
+  const waiting = [...D.jobs.values()].filter(j => j.native && !ids.has(j.meta.id)).map(j => j.meta);
+  return waiting.length ? [...waiting, ...D.files].sort((a, b) => b.createdAt - a.createdAt) : D.files;
+}
+// PC: 주고받는 중이면 창을 닫아도 끝날 때까지 앱이 숨어서 남도록 알려줌 (electron/main.cjs)
+function reportBusy() {
+  if (platform !== 'desktop') return;
+  let done = 0, total = 0;
+  D.jobs.forEach(j => { done += j.done; total += j.total; });
+  window.syncnote.driveBusy({ count: D.jobs.size, percent: total ? Math.round(done / total * 100) : 0 });
+}
+
+/* ---------- PC에서 보내기 ---------- */
 
 async function upload(src) {
   const id = newId();
-  const meta = {
-    id, name: String(src.name).slice(0, 200), size: src.size, type: src.type,
-    chunks: Math.ceil(src.size / CHUNK), from: DEVICE.id, fromName: DEVICE.name,
-    createdAt: Date.now(), state: 'uploading', thumb: await makeThumb(src), got: {},
-  };
+  const meta = newMeta(id, src);
   const job = { kind: 'up', done: 0, total: meta.chunks };
   D.jobs.set(id, job);
+  reportBusy();
+  meta.thumb = await makeThumb(src);
   D.api.saveMeta(meta).catch(e => console.error(e));
   got[id] = ''; saveGot(); // 내가 보낸 파일은 내가 다시 받지 않음
   try {
-    let next = 0;
+    let next = 0, failed = false;
+    const alive = () => !failed && !D.cancelled.has(id);
     const worker = async () => {
-      while (next < meta.chunks) {
+      while (next < meta.chunks && !failed) {
         if (D.cancelled.has(id)) throw new Error('cancelled');
         const i = next++;
-        await putChunk(id, i, await src.read(i * CHUNK, CHUNK));
+        await putChunk(id, i, await src.read(i * CHUNK, CHUNK), alive);
         job.done++;
         paintProgress(id);
       }
     };
-    await Promise.all(Array.from({ length: PARALLEL }, worker));
+    // 하나가 실패하면 나머지도 멈출 때까지 기다린 뒤 정리 (서버에 조각이 남지 않게)
+    const results = await Promise.allSettled(Array.from({ length: PARALLEL }, () => worker().catch(e => { failed = true; throw e; })));
+    const bad = results.find(r => r.status === 'rejected');
+    if (bad) throw bad.reason;
     if (D.cancelled.has(id)) throw new Error('cancelled');
+    await D.api.patchMeta(id, { state: 'ready' }); // 서버에 반영될 때까지 기다려야 창을 닫아둔 상태에서 꺼져도 안전
     D.jobs.delete(id);
-    D.api.patchMeta(id, { state: 'ready' }).catch(e => console.error(e));
     D.toast(`'${meta.name}' 보냄`);
   } catch (e) {
-    D.jobs.delete(id);
-    if (e.message !== 'cancelled') { console.error(e); D.toast(`'${meta.name}' 보내기 실패: ${e.message}`); }
+    // not-found: 올리는 사이 다른 기기에서 지운 파일
+    if (e.message !== 'cancelled' && e.code !== 'not-found' && !D.cancelled.has(id)) {
+      console.error(e);
+      D.toast(`'${meta.name}' 보내기 실패: ${e.message}`);
+      if (platform === 'desktop') window.syncnote.driveFailed(`'${meta.name}' 보내기 실패: ${e.message}`);
+    }
     // 올리다 만 조각 정리
-    deleteChunks(id, meta.chunks).catch(() => {});
-    D.api.removeMeta(id).catch(() => {});
+    D.api?.removeMeta(id).catch(() => {});
+    await deleteChunks(id, meta.chunks).catch(() => {});
+    D.jobs.delete(id);
   } finally {
     src.done?.();
     render();
@@ -341,7 +417,13 @@ function openFile(meta) {
 async function removeFile(meta) {
   D.cancelled.add(meta.id);
   D.queue = D.queue.filter(q => q.meta.id !== meta.id);
-  if (D.jobs.get(meta.id)?.waiting) D.jobs.delete(meta.id);
+  const job = D.jobs.get(meta.id);
+  if (job?.native) { // 폰에서 보내던 파일: 안드로이드 쪽이 멈추고 서버 조각까지 지움
+    Object.assign(job, { waiting: true, note: '취소하는 중…' });
+    render();
+    return D.native.cancelUploads({ ids: [meta.id] }).catch(e => console.error(e));
+  }
+  if (job?.waiting) D.jobs.delete(meta.id);
   try {
     await deleteChunks(meta.id, meta.chunks || 0);
     await D.api.removeMeta(meta.id);
@@ -378,18 +460,20 @@ function onFiles(list) {
 }
 
 function render() {
+  reportBusy();
   if (!D.visible) return;
   const loggedIn = !!D.api;
   $('dvNeedLogin').classList.toggle('hidden', loggedIn);
   $('dvBody').classList.toggle('hidden', !loggedIn);
   if (!loggedIn) return;
 
-  const used = D.files.reduce((a, f) => a + (f.size || 0), 0);
+  const files = allFiles();
+  const used = files.reduce((a, f) => a + Math.max(0, f.size || 0), 0);
   $('dvUsageBar').style.width = Math.min(100, used / MAX_TOTAL * 100) + '%';
   $('dvUsageText').textContent = `${fmtSize(used)} / ${fmtSize(MAX_TOTAL)} 사용 · 올린 파일은 ${KEEP_DAYS}일 뒤 서버에서 자동 삭제 (받은 파일은 그대로 남아요)`;
 
-  $('dvList').replaceChildren(...D.files.map(row));
-  $('dvEmpty').classList.toggle('hidden', D.files.length > 0);
+  $('dvList').replaceChildren(...files.map(row));
+  $('dvEmpty').classList.toggle('hidden', files.length > 0);
 }
 
 function row(f) {
@@ -405,12 +489,12 @@ function row(f) {
   const name = el('div', 'dv-name', f.name); name.title = f.name;
   const left = Math.max(0, KEEP_DAYS - Math.floor((Date.now() - f.createdAt) / DAY));
   let state;
-  if (job) state = job.waiting ? '받기 대기 중' : '';
+  if (job) state = !job.waiting ? '' : job.note || (job.kind === 'up' ? '보내기 대기 중' : '받기 대기 중');
   else if (f.state !== 'ready') state = mine ? '보내기 중단됨' : `${f.fromName || '다른 기기'}에서 올리는 중…`;
   else if (mine) state = Object.keys(f.got || {}).some(d => d !== DEVICE.id) ? '상대 기기가 받음 ✓' : '보냄 · 상대 기기가 아직 안 받음';
   else state = got[f.id] ? '받음 ✓' : '아직 안 받음';
   const sub = el('div', 'dv-sub',
-    `${mine ? '이 기기에서 보냄' : (f.fromName || '다른 기기') + '에서'} · ${fmtSize(f.size || 0)} · ${fmtTime(f.createdAt)}${state ? ' · ' + state : ''} · ${left}일 후 삭제`);
+    `${mine ? '이 기기에서 보냄' : (f.fromName || '다른 기기') + '에서'} · ${fmtSize(Math.max(0, f.size || 0))} · ${fmtTime(f.createdAt)}${state ? ' · ' + state : ''} · ${left}일 후 삭제`);
   info.append(name, sub);
   if (job && !job.waiting) {
     const bar = el('div', 'dv-prog'); const fill = el('i'); bar.append(fill);
@@ -444,6 +528,7 @@ function row(f) {
   return r;
 }
 function paintProgress(id) {
+  reportBusy();
   const job = D.jobs.get(id);
   const r = D.visible && job && $('dvList').querySelector(`.dv-row[data-id="${id}"]`);
   if (!r) return;
@@ -460,9 +545,13 @@ export async function driveInit({ toast, onShare }) {
   $('dvSendIcon').innerHTML = svg('upload');
   $('dvFolderIcon').innerHTML = svg('folder');
   $('dvHint').textContent = platform === 'android'
-    ? '갤러리나 파일 앱에서 공유 → 미니노트를 고르면 바로 보내져요.'
-    : platform === 'desktop' ? '이 화면에 파일을 끌어다 놓거나, 복사한 이미지를 Ctrl+V 해도 돼요.' : '';
-  $('dvSend').onclick = () => $('dvInput').click();
+    ? '갤러리나 파일 앱에서 공유 → 미니노트를 고르면 바로 보내져요. 보내는 중에 앱을 꺼도 계속 올라가요.'
+    : platform === 'desktop' ? '이 화면에 파일을 끌어다 놓거나, 복사한 이미지를 Ctrl+V 해도 돼요. 보내는 중에 창을 닫아도 계속 올라가요.' : '';
+  $('dvSend').onclick = async () => {
+    if (platform !== 'android') return $('dvInput').click();
+    try { await sendNative((await D.native.pickFiles()).files); }
+    catch (e) { console.error(e); D.toast('파일을 고르지 못했어요: ' + e.message); }
+  };
   $('dvInput').onchange = e => { sendSources([...e.target.files].map(blobSource)); e.target.value = ''; };
   $('dvPick').onclick = pickFolder;
   $('dvOpen').onclick = openFolder;
@@ -496,6 +585,10 @@ export async function driveInit({ toast, onShare }) {
     const { registerPlugin } = await import('@capacitor/core');
     D.native = registerPlugin('MiniDrive');
     D.native.addListener('shared', takeShared);
+    D.native.addListener('upload', onNativeUpload);
+    // 앱이 꺼져 있거나 내려가 있는 동안에도 올라가던 파일 이어서 표시
+    refreshUploads();
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshUploads(); });
     takeShared();
   }
   refreshFolder();
@@ -507,7 +600,7 @@ async function takeShared() {
     D.onShare();
     // 로그인 확인이 끝날 때까지 잠깐 기다림 (앱이 꺼져 있다가 공유로 켜진 경우)
     for (let i = 0; i < 40 && !D.api; i++) await sleep(250);
-    sendSources(files.map(sharedSource));
+    sendNative(files);
   } catch (e) { console.error(e); }
 }
 
@@ -522,6 +615,11 @@ export function driveStop() {
   if (D.unsub) { D.unsub(); D.unsub = null; }
   D.api = null; D.files = []; D.queue = [];
   render();
+}
+// 로그아웃 직전: 폰에서 뒤로 돌고 있는 보내기를 모두 취소
+export async function driveSignOut() {
+  const ids = [...D.jobs].filter(([, j]) => j.native).map(([id]) => id);
+  if (ids.length) await D.native.cancelUploads({ ids }).catch(e => console.error(e));
 }
 export function driveSetVisible(on) {
   D.visible = on;

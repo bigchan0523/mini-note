@@ -121,6 +121,8 @@ export function initFirebase(config) {
         uid: user.uid,
         projectId: options.projectId,
         token: () => user.getIdToken(),
+        // 폰에서 앱이 꺼진 뒤에도 올릴 수 있게 안드로이드 쪽에 넘기는 로그인 정보 (앱 전용 폴더에만 저장, 다 보내면 삭제)
+        nativeAuth: () => ({ uid: user.uid, projectId: options.projectId, apiKey: options.apiKey, refreshToken: user.refreshToken }),
         subscribe: (cb, onErr) => onSnapshot(col, snap => cb(snap.docs.map(d => ({ ...d.data(), id: d.id }))), onErr),
         saveMeta: m => setDoc(doc(col, m.id), m),
         patchMeta: (id, patch) => updateDoc(doc(col, id), patch),

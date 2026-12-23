@@ -1,6 +1,6 @@
 import { firebaseConfig } from './firebase-config.js';
 import { LocalStore, initFirebase, platform } from './store.js';
-import { driveInit, driveStart, driveStop, driveSetVisible } from './drive.js';
+import { driveInit, driveStart, driveStop, driveSetVisible, driveSignOut } from './drive.js';
 
 const COLORS = [
   ['red', '빨강'], ['orange', '주황'], ['yellow', '노랑'], ['green', '초록'], ['blue', '파랑'],
@@ -27,6 +27,8 @@ const SENT_FG = 'rgb(1, 2, 3)';
 const SENT_BG = 'rgb(1, 2, 4)';
 
 const ICONS = {
+  up: 'M4 12l1.41 1.41L11 7.83V20h2V7.83l5.58 5.59L20 12l-8-8-8 8z',
+  down: 'M20 12l-1.41-1.41L13 16.17V4h-2v12.17l-5.58-5.59L4 12l8 8 8-8z',
   back: 'M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z',
   pin: 'M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3z',
   check: 'M22 7h-9v2h9V7zm0 8h-9v2h9v-2zM5.54 11 2 7.46l1.41-1.41 2.12 2.12 4.24-4.24 1.41 1.41L5.54 11zm0 8L2 15.46l1.41-1.41 2.12 2.12 4.24-4.24 1.41 1.41L5.54 19z',
@@ -194,6 +196,7 @@ function boot() {
   bindUI();
   bindRich();
   trackViewport();
+  bindJump();
   driveInit({ toast, onShare: () => setDriveMode(true) }).catch(e => console.error(e));
 
   const hasConfig = !!(firebaseConfig.apiKey && firebaseConfig.projectId);
@@ -217,6 +220,18 @@ function trackViewport() {
   const fit = () => document.documentElement.style.setProperty('--vvh', vv.height + 'px');
   vv.addEventListener('resize', fit);
   fit();
+}
+
+// 폰: 노트 우측 하단의 맨 위/맨 아래 버튼. 스크롤할 게 있을 때만 보임 (PC에서는 style.css가 숨김)
+function bindJump() {
+  const body = $('edBody'), jump = $('edJump');
+  const check = () => jump.classList.toggle('hidden', body.scrollHeight - body.clientHeight < 60);
+  new ResizeObserver(check).observe(body);
+  new MutationObserver(check).observe(body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class'] });
+  // 눌러도 키보드가 내려가지 않게
+  jump.querySelectorAll('button').forEach(b => b.addEventListener('pointerdown', e => e.preventDefault()));
+  $('edTop').onclick = () => { body.scrollTop = 0; };
+  $('edBottom').onclick = () => { body.scrollTop = body.scrollHeight; };
 }
 
 function showScreen(id) {
@@ -1381,10 +1396,11 @@ function bindUI() {
   };
   $('syncBtn').onclick = syncNow;
   $('mLogin').onclick = () => { closeMenus(); doSignIn(); };
-  $('mLogout').onclick = () => {
+  $('mLogout').onclick = async () => {
     closeMenus();
     if (!confirm('로그아웃할까요? 이 기기의 동기화 캐시가 지워지고, 노트는 계정에 그대로 남아 있어요.')) return;
     pref.set('mode', '');
+    await driveSignOut();
     S.fb.signOut();
   };
 
