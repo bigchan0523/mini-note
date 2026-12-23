@@ -545,8 +545,8 @@ export async function driveInit({ toast, onShare }) {
   $('dvSendIcon').innerHTML = svg('upload');
   $('dvFolderIcon').innerHTML = svg('folder');
   $('dvHint').textContent = platform === 'android'
-    ? '갤러리나 파일 앱에서 공유 → 미니노트를 고르면 바로 보내져요. 보내는 중에 앱을 꺼도 계속 올라가요.'
-    : platform === 'desktop' ? '이 화면에 파일을 끌어다 놓거나, 복사한 이미지를 Ctrl+V 해도 돼요. 보내는 중에 창을 닫아도 계속 올라가요.' : '';
+    ? '갤러리나 파일 앱에서 공유 → 미니노트를 고르면 바로 보내져요. 보내는 중에 앱을 꺼도 계속 올라가고, 다 올라가면 자동으로 끝나요.'
+    : platform === 'desktop' ? '이 화면에 파일을 끌어다 놓거나, 복사한 이미지를 Ctrl+V 해도 돼요. 보내는 중에 창을 닫아도 계속 올라가고, 다 올라가면 자동으로 꺼져요.' : '';
   $('dvSend').onclick = async () => {
     if (platform !== 'android') return $('dvInput').click();
     try { await sendNative((await D.native.pickFiles()).files); }

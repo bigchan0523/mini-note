@@ -340,6 +340,7 @@ public class UploadWorker extends Worker {
 
     /** 진행 알림을 띄우면서 '포그라운드 작업'으로 등록 → 앱을 꺼도 안드로이드가 죽이지 않음 */
     private void foreground(Context c, String name, int done, int total) {
+        if (isStopped()) return; // 멈춘 뒤에 다시 등록하면 진행 알림이 남을 수 있음
         Notification n = builder(c).setSmallIcon(android.R.drawable.stat_sys_upload).setOngoing(true).setOnlyAlertOnce(true)
                 .setContentTitle("파일 보내는 중").setContentText(name).setProgress(total, done, total == 0).build();
         try {

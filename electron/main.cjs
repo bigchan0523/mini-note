@@ -58,6 +58,7 @@ function focusWindow() {
 let busy = { count: 0, percent: 0 };
 let tray = null;    // 숨어서 도는 동안에만 있음
 let quitting = false;
+let failures = [];   // 숨어 있는 동안 못 보낸 파일 (끝날 때 한꺼번에 알려줌)
 function keepAliveWhileBusy() {
   win.on('close', e => {
     if (quitting || !busy.count) return;
@@ -71,22 +72,28 @@ function keepAliveWhileBusy() {
     ]));
     tray.on('click', focusWindow);
     updateTray();
-    tray.displayBalloon({ title: '미니노트', content: '파일을 마저 보내는 중이에요. 다 끝나면 알아서 꺼져요.', iconType: 'info' });
+    tray.displayBalloon({ title: '미니노트', content: '파일을 마저 보내는 중이에요. 다 끝나면 자동으로 꺼져요.', iconType: 'info' });
   });
   // 화면 쪽이 죽으면 더 기다릴 게 없음
   win.webContents.on('render-process-gone', () => { busy = { count: 0, percent: 0 }; if (tray) app.quit(); });
   ipcMain.on('drive-busy', (_e, info) => {
     busy = info;
     if (!tray) return;
-    if (busy.count) updateTray(); else app.quit();
+    if (busy.count) updateTray(); else finishBackground();
   });
-  // 창이 숨어 있을 때 실패하면 화면의 알림이 안 보이므로 따로 알려줌
-  ipcMain.on('drive-failed', (_e, msg) => {
-    if (tray) { focusWindow(); dialog.showMessageBox(win, { type: 'warning', title: '미니드라이브', message: msg }); }
-  });
+  ipcMain.on('drive-failed', (_e, msg) => { if (tray) failures.push(msg); });
+}
+// 숨어서 하던 전송이 모두 끝남 → 종료. 실패한 파일이 있으면 창을 띄우지 않고 알림만 보여준 뒤 종료
+async function finishBackground() {
+  if (failures.length) {
+    const message = failures.join('\n');
+    failures = [];
+    await dialog.showMessageBox({ type: 'warning', title: '미니드라이브', message });
+  }
+  if (tray && !busy.count) app.quit(); // 그 사이 창을 다시 열었으면 끄지 않음
 }
 function updateTray() { tray.setToolTip(`미니노트 - 파일 ${busy.count}개 전송 중 ${busy.percent}%`); }
-function leaveBackground() { if (tray) { tray.destroy(); tray = null; } }
+function leaveBackground() { failures = []; if (tray) { tray.destroy(); tray = null; } }
 
 /* ---------- 미니드라이브: 받은 파일을 폴더에 저장 ---------- */
 // 화면(web/drive.js)이 파일 조각을 base64로 순서대로 넘겨주면 '이름.part' 에 이어 쓰고, 다 받으면 원래 이름으로 바꾼다
