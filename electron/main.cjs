@@ -72,7 +72,7 @@ function keepAliveWhileBusy() {
     ]));
     tray.on('click', focusWindow);
     updateTray();
-    tray.displayBalloon({ title: '미니노트', content: '파일을 마저 보내는 중이에요. 다 끝나면 자동으로 꺼져요.', iconType: 'info' });
+    tray.displayBalloon({ title: '미니노트', content: '파일을 마저 보내는 중이에요. 다 끝나면 알아서 꺼져요.', iconType: 'info' });
   });
   // 화면 쪽이 죽으면 더 기다릴 게 없음
   win.webContents.on('render-process-gone', () => { busy = { count: 0, percent: 0 }; if (tray) app.quit(); });
